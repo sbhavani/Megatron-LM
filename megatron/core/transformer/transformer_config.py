@@ -1053,6 +1053,11 @@ class TransformerConfig(ModelParallelConfig):
     moe_router_group_topk: Optional[int] = None
     """Number of selected groups for group-limited routing."""
 
+    moe_upcycling_exact_granularity: Optional[int] = None
+    """Dense-to-expert FFN width ratio for exact upcycling. Enables routing to complete
+    groups and normalizes their selected expert weights for the run. The converted MoE
+    matches the original dense MLP at initialization in exact arithmetic."""
+
     moe_router_pre_softmax: bool = False
     """Enable pre-softmax(pre-sigmoid) routing for MoE, which means softmax is before the
     top-k selection.
@@ -4397,8 +4402,54 @@ class TransformerConfig(ModelParallelConfig):
                     "moe_router_padding_for_quantization."
                 )
 
+        granularity = self.moe_upcycling_exact_granularity
+        if granularity is not None and granularity <= 0:
+            raise ValueError("moe_upcycling_exact_granularity must be positive.")
+        if granularity is not None and self.num_moe_experts is not None:
+            if (
+                self.num_moe_experts % granularity != 0
+                or self.moe_router_topk % granularity != 0
+                or not 0 < self.moe_router_topk <= self.num_moe_experts
+            ):
+                raise ValueError(
+                    "Exact upcycling requires positive expert count and router top-k "
+                    "divisible by moe_upcycling_exact_granularity."
+                )
+            if (
+                self.moe_router_score_function != "softmax"
+                or "sinkhorn" in self.moe_router_load_balancing_type
+                or "quantile_balancing" in self.moe_router_load_balancing_type
+                or self.moe_num_hash_layers
+                or self.moe_router_topk_scaling_factor not in (None, 1.0)
+            ):
+                raise ValueError("Exact upcycling requires standard softmax top-k routing.")
+            if (
+                self.moe_router_num_groups is not None
+                or self.moe_router_group_topk is not None
+                or self.moe_router_topk_limited_devices is not None
+            ):
+                raise ValueError("Exact upcycling derives its own router groups.")
+            if (
+                self.moe_expert_capacity_factor is not None
+                or self.moe_enable_routing_replay
+                or self.moe_router_force_load_balancing
+                or self.moe_router_force_biased is not None
+            ):
+                raise ValueError(
+                    "Exact upcycling requires the selected routes and weights to be used as-is."
+                )
+            if (
+                self.moe_latent_size is not None
+                or self.moe_shared_expert_intermediate_size is not None
+                or self.moe_megakernel_backend is not None
+                or self.transformer_impl == "inference_optimized"
+                or self.use_inference_optimized_layers
+            ):
+                raise ValueError("Exact upcycling requires standard routed MLP experts.")
+
         if (
             self.moe_router_topk == 1
+            and self.moe_upcycling_exact_granularity is None
             and self.moe_router_score_function == "softmax"
             and not self.moe_router_pre_softmax
             and self.moe_router_load_balancing_type != "sinkhorn"

@@ -1,4 +1,5 @@
 # Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
+import inspect
 import os
 import sys
 
@@ -45,7 +46,7 @@ from megatron.training.global_vars import (
     set_run_config,
 )
 from megatron.training.training import get_model, setup_model_and_optimizer
-from tests.unit_tests.test_utilities import Utils
+from tests.unit_tests.test_utilities import Utils, te_reads_legacy_grouped_env
 
 if HAVE_TE:
     from megatron.core.extensions.transformer_engine import (
@@ -444,6 +445,8 @@ class TestUpcyclingGLUAndBiases:
         moe_router_pre_softmax: bool = False,
         hidden_size: int = 64,
         dense_ffn_hidden_size: int = 128,
+        exact_upcycling: bool = False,
+        packed_bias: bool = False,
     ):
         pg = ProcessGroupCollection.use_mpu_process_groups()
         moe_ffn_hidden_size = dense_ffn_hidden_size // granularity
@@ -457,7 +460,8 @@ class TestUpcyclingGLUAndBiases:
             bias_activation_fusion=False,
             hidden_dropout=0.0,
             attention_dropout=0.0,
-            params_dtype=torch.float32,
+            params_dtype=torch.bfloat16 if packed_bias else torch.float32,
+            bf16=packed_bias,
         )
         dense_cfg = TransformerConfig(ffn_hidden_size=dense_ffn_hidden_size, **common)
         moe_cfg = TransformerConfig(
@@ -467,8 +471,11 @@ class TestUpcyclingGLUAndBiases:
             moe_router_topk=moe_router_topk,
             moe_router_load_balancing_type="none",
             moe_router_pre_softmax=moe_router_pre_softmax,
+            moe_upcycling_exact_granularity=granularity if exact_upcycling else None,
             moe_token_dispatcher_type="alltoall",
             moe_grouped_gemm=grouped_gemm,
+            moe_use_grouped_tensor=packed_bias,
+            moe_single_grouped_bias=packed_bias,
             **common,
         )
         fc1_cls = TEColumnParallelLinear if grouped_gemm else ColumnParallelLinear
@@ -604,6 +611,87 @@ class TestUpcyclingGLUAndBiases:
             ym = ym + bm if bm is not None else ym
         rel_l2_err = ((ym - yd).norm() / yd.norm()).item()
         assert rel_l2_err < max_rel_err, f"rel_l2_err={rel_l2_err} exceeded {max_rel_err}"
+
+    @pytest.mark.parametrize(
+        ("activation_func", "grouped_gemm", "pre_softmax", "tied"),
+        [
+            (squared_relu, False, True, False),
+            (squared_relu, False, False, True),
+            (F.gelu, True, True, False),
+            (F.silu, False, True, False),
+        ],
+    )
+    def test_exact_upcycling_preserves_dense_output(
+        self, activation_func, grouped_gemm, pre_softmax, tied
+    ):
+        if grouped_gemm and (not HAVE_TE or not is_te_min_version("2.1.0")):
+            pytest.skip("grouped_gemm requires TransformerEngine >= 2.1.0")
+
+        dense_layer, moe_layer = self._build_dense_and_moe_layers(
+            activation_func=activation_func,
+            gated_linear_unit=True,
+            add_bias_linear=True,
+            grouped_gemm=grouped_gemm,
+            granularity=2,
+            num_experts=8,
+            moe_router_pre_softmax=pre_softmax,
+            exact_upcycling=True,
+        )
+        with torch.no_grad():
+            moe_layer.mlp.router.weight.zero_()
+            scores = [0.0, 0.0, 1.0, 1.0] if tied else [1.0, 0.0, -1.0, -2.0]
+            moe_layer.mlp.router.bias[:4].copy_(
+                torch.tensor(scores, device=moe_layer.mlp.router.bias.device)
+            )
+        state_dict = upcycling_utils.upcycle_state_dict([moe_layer], [dense_layer])["model"]
+        moe_layer.load_state_dict(state_dict, strict=True)
+
+        x = torch.randn(16, 2, 64, device="cuda")
+        with torch.no_grad():
+            probs, _ = moe_layer.mlp.router(x)
+            shard_mass = probs.reshape(-1, 4, 2).sum(dim=1)
+            torch.testing.assert_close(shard_mass, torch.full_like(shard_mass, 0.5))
+            dense, dense_bias = dense_layer._run_mlp(x, x, None, None)
+            moe, moe_bias = moe_layer._run_mlp(x, x, None, None)
+        dense = dense + dense_bias if dense_bias is not None else dense
+        moe = moe + moe_bias if moe_bias is not None else moe
+        torch.testing.assert_close(moe, dense, rtol=2e-3, atol=3e-4)
+
+    def test_exact_upcycling_loads_packed_biases(self, monkeypatch):
+        if not HAVE_TE or not is_te_min_version("2.14.0"):
+            pytest.skip("Packed bias requires TransformerEngine >= 2.14.0")
+        from transformer_engine.pytorch.module import GroupedLinear
+
+        if not {"use_grouped_tensor", "single_grouped_bias"} <= inspect.signature(
+            GroupedLinear.__init__
+        ).parameters.keys():
+            pytest.skip("This TransformerEngine build does not support packed grouped biases")
+        if te_reads_legacy_grouped_env():
+            monkeypatch.setenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "1")
+
+        dense_layer, moe_layer = self._build_dense_and_moe_layers(
+            activation_func=squared_relu,
+            gated_linear_unit=True,
+            add_bias_linear=True,
+            grouped_gemm=True,
+            granularity=2,
+            exact_upcycling=True,
+            packed_bias=True,
+        )
+        state_dict = upcycling_utils.upcycle_state_dict([moe_layer], [dense_layer])["model"]
+        moe_layer.load_state_dict(state_dict, strict=True)
+
+        gate, up = dense_layer.mlp.linear_fc1.bias.detach().chunk(2)
+        expected_fc1 = torch.stack([torch.cat(pair) for pair in zip(gate.chunk(2), up.chunk(2))])
+        experts = moe_layer.mlp.experts
+        expected_fc1 = expected_fc1.repeat(2, 1)
+        expected_fc2 = dense_layer.mlp.linear_fc2.bias.detach().repeat(4, 1)
+        torch.testing.assert_close(
+            experts.linear_fc1.bias.rowwise_data.view_as(expected_fc1), expected_fc1
+        )
+        torch.testing.assert_close(
+            experts.linear_fc2.bias.rowwise_data.view_as(expected_fc2), expected_fc2
+        )
 
     def test_fc1_bias_size_one_and_fc2_bias_pre_softmax_scaling(self):
         dense_layer, moe_layer = self._build_dense_and_moe_layers(

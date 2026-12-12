@@ -93,6 +93,12 @@ def _get_config(moe_model, dense_model):
     ), "The number of experts must be divisible by granularity for upcycling"
     expansion_rate = num_experts // granularity
 
+    exact_granularity = mlp.config.moe_upcycling_exact_granularity
+    if exact_granularity is not None and exact_granularity != granularity:
+        raise ValueError(
+            "moe_upcycling_exact_granularity must match the dense-to-expert FFN width ratio."
+        )
+
     return (
         num_local_experts,
         moe_router_topk,
@@ -103,6 +109,7 @@ def _get_config(moe_model, dense_model):
         activation_func_name,
         moe_router_pre_softmax,
         ep_rank,
+        exact_granularity is not None,
     )
 
 
@@ -133,6 +140,7 @@ def _convert_to_moe_state_dict(moe_model, dense_model):
         activation_func_name,
         moe_router_pre_softmax,
         ep_rank,
+        exact_upcycling,
     ) = _get_config(moe_model, dense_model)
 
     def _process_router_param(value):
@@ -164,8 +172,11 @@ def _convert_to_moe_state_dict(moe_model, dense_model):
 
     def _process_fc1_weight_param(param):
         param = param.clone()
-        scale = _get_weight_scale()
-        param = param * scale
+        if exact_upcycling:
+            if param.size(0) % (granularity * (2 if gated_linear_unit else 1)) != 0:
+                raise ValueError("Exact upcycling requires evenly divisible FC1 shards.")
+        else:
+            param = param * _get_weight_scale()
         if gated_linear_unit:
             param_1, param_2 = torch.chunk(param, 2, dim=0)
             params_1 = torch.tensor_split(param_1, granularity, dim=0)
@@ -181,15 +192,16 @@ def _convert_to_moe_state_dict(moe_model, dense_model):
 
     def _process_fc2_weight_param(param):
         param = param.clone()
-        scale = _get_weight_scale()
-        param = param * scale
+        if exact_upcycling and param.size(1) % granularity != 0:
+            raise ValueError("Exact upcycling requires evenly divisible FC2 shards.")
+        param = param * (granularity if exact_upcycling else _get_weight_scale())
         params = torch.tensor_split(param, granularity, dim=1)
         params = params * expansion_rate
         return params
 
     def _process_fc2_bias_param(param):
         param = param.clone()
-        if moe_router_pre_softmax:
+        if moe_router_pre_softmax and not exact_upcycling:
             param = param * ((expansion_rate * granularity) / moe_router_topk)
         params = param.repeat(granularity * expansion_rate, 1)
         return params
@@ -260,9 +272,18 @@ def _convert_to_moe_state_dict(moe_model, dense_model):
         for key in keys:
             param = src_dict[key]
             params = value_process_func(param)
+            start = ep_rank * num_local_experts
+            if experts_type == ExpertsType.TEGroupedMLP:
+                packed_key = key.replace(key_replace_old, key_replace_new).format("")
+                if packed_key in dist_dict:
+                    # Use the same expert-major layout as the grouped parameter load hook.
+                    dist_dict[packed_key] = torch.stack(
+                        list(params[start : start + num_local_experts]), dim=0
+                    )
+                    continue
             for idx in range(num_local_experts):
                 new_key = key.replace(key_replace_old, key_replace_new).format(idx)
-                dist_dict[new_key] = params[ep_rank * num_local_experts + idx].clone()
+                dist_dict[new_key] = params[start + idx].clone()
         return
 
     if experts_type == ExpertsType.SequentialMLP:

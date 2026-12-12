@@ -467,6 +467,17 @@ In addition to the default upcycling strategy, we also support granular upcyclin
 
 Note: The MoE model structure is defined through script arguments. All MoE-related arguments (such as `--num-experts`) can be customized; however, other model structure arguments must be consistent with those of the dense model. For granular upcycling strategy, the moe's FFN hidden size should be set as dense FFN hidden size divided by `--moe-upcycling-granularity`.
 
+For exact step-zero upcycling, use `--moe-upcycling-exact-granularity G` with
+`--moe-use-upcycling`. It sets the conversion granularity and uses complete groups of
+`G` experts with softmax over the selected experts. Both expert count and top-k must be
+multiples of `G`. Set `--moe-ffn-hidden-size` to the dense width divided by `G`.
+The converter preserves FC1 and both biases and multiplies FC2 weights
+by `G`. At initialization every selected group contains one copy of each dense shard
+with equal scores within the group, so the expert weights cancel the FC2 multiplier.
+Keep `--moe-upcycling-exact-granularity` on resume to retain this routing policy. The
+policy stays active during training. Output equality applies at initialization, subject
+to floating-point rounding.
+
 ## Training Optimizations
 MoE training faces three fundamental performance bottlenecks: **Memory Wall**, **Communication Wall**, and **Compute Efficiency Wall**. The following optimizations address each of these challenges.
 

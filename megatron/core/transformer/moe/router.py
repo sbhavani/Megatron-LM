@@ -1342,7 +1342,8 @@ class TopKRouter(Router):
                 "Hash routing requires a layer number. Construct the router through MoELayer "
                 "or call set_layer_number() before routing."
             )
-        if self._use_fused_aux_scores(
+        upcycling_granularity = self.config.moe_upcycling_exact_granularity
+        if upcycling_granularity is None and self._use_fused_aux_scores(
             logits, padding_mask, bsz, topk_indices_dtype, observe_router_diagnostics
         ):
             return self._fused_aux_scores_routing(logits, seq_length, bsz, packed_seq_params)
@@ -1363,9 +1364,20 @@ class TopKRouter(Router):
             )
         else:
             # TE capability controls the implementation, not the requested output format.
-            fused = self.config.moe_router_fusion and (
-                not dense_output or fused_topk_with_score_function_supports_topk_indices
+            fused = (
+                upcycling_granularity is None
+                and self.config.moe_router_fusion
+                and (not dense_output or fused_topk_with_score_function_supports_topk_indices)
             )
+            num_groups = self.config.moe_router_num_groups
+            group_topk = self.config.moe_router_group_topk
+            use_pre_softmax = self.config.moe_router_pre_softmax
+            if upcycling_granularity is not None:
+                # Each group contains one copy of each dense shard. Selecting whole groups and
+                # normalizing afterwards gives every shard the same total weight at initialization.
+                num_groups = self.config.num_moe_experts // upcycling_granularity
+                group_topk = self.topk // upcycling_granularity
+                use_pre_softmax = False
             topk_indices = (
                 torch.empty(
                     (logits.shape[0], self.topk), dtype=topk_indices_dtype, device=logits.device
@@ -1376,9 +1388,9 @@ class TopKRouter(Router):
             probs, routing_map = topk_routing_with_score_function(
                 logits,
                 self.topk,
-                use_pre_softmax=self.config.moe_router_pre_softmax,
-                num_groups=self.config.moe_router_num_groups,
-                group_topk=self.config.moe_router_group_topk,
+                use_pre_softmax=use_pre_softmax,
+                num_groups=num_groups,
+                group_topk=group_topk,
                 scaling_factor=self.config.moe_router_topk_scaling_factor,
                 score_function=self.score_function,
                 expert_bias=self.expert_bias,

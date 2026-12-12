@@ -2586,6 +2586,11 @@ def setup_model_and_optimizer(
             start_memory_history_recording(cfg_container.profiling)
 
             model_config = cfg.model
+            if transformer_config is not None:
+                model_config = dataclasses.replace(
+                    model_config, transformer=transformer_config,
+                    pre_wrap_hooks=list(model_config.pre_wrap_hooks),
+                )
             builder_cls = model_config.get_builder_cls()
 
             # Inject selective/all-layer freezing before wrapping so DDP/FSDP only allocates
@@ -2771,29 +2776,36 @@ def setup_model_and_optimizer(
         num_experts = args.num_experts
         expert_model_parallel_size = args.expert_model_parallel_size
         moe_ffn_hidden_size = args.ffn_hidden_size
+        exact_granularity = cfg.model.transformer.moe_upcycling_exact_granularity
+        dense_ffn_hidden_size = (
+            cfg.model.transformer.moe_ffn_hidden_size * exact_granularity
+            if exact_granularity is not None
+            else moe_ffn_hidden_size * args.moe_upcycling_granularity
+        )
 
-        # set dense model related args in to global args before getting dense model
-        args.num_experts = None
-        args.expert_model_parallel_size = 1
-        args.ffn_hidden_size = moe_ffn_hidden_size * args.moe_upcycling_granularity
-
-        # get dense model
         dense_transformer_config = None
-        if not use_model_builder:
-            # Preserve callback upcycling without mutating the live MoE config.
-            # Native-builder upcycling and its legacy policy remain a separate follow-up.
+        if exact_granularity is not None or not use_model_builder:
             dense_transformer_config = copy.deepcopy(cfg.model.transformer)
             dense_transformer_config.num_moe_experts = None
             dense_transformer_config.expert_model_parallel_size = 1
-            dense_transformer_config.ffn_hidden_size *= args.moe_upcycling_granularity
-        dense_model_for_upcycling = _build_model_wrapper(
-            wrap_with_ddp=True, transformer_config=dense_transformer_config
-        )
+            if exact_granularity is None:
+                dense_transformer_config.ffn_hidden_size *= args.moe_upcycling_granularity
+            else:
+                dense_transformer_config.moe_upcycling_exact_granularity = None
+                dense_transformer_config.ffn_hidden_size = dense_ffn_hidden_size
 
-        # recover moe upcycling related args in global args before executing upcycling
-        args.num_experts = num_experts
-        args.expert_model_parallel_size = expert_model_parallel_size
-        args.ffn_hidden_size = moe_ffn_hidden_size
+        # Callback builders can still read these fields from the global arguments.
+        args.num_experts = None
+        args.expert_model_parallel_size = 1
+        args.ffn_hidden_size = dense_ffn_hidden_size
+        try:
+            dense_model_for_upcycling = _build_model_wrapper(
+                wrap_with_ddp=True, transformer_config=dense_transformer_config
+            )
+        finally:
+            args.num_experts = num_experts
+            args.expert_model_parallel_size = expert_model_parallel_size
+            args.ffn_hidden_size = moe_ffn_hidden_size
 
         # execute upcycling
         _, train_state.num_floating_point_operations_so_far = upcycling_utils.load_and_upcycle_model(
